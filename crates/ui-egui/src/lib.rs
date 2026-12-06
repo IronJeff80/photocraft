@@ -47,6 +47,7 @@ pub mod home_recent_ui;
 pub mod i18n;
 mod icon_data;
 pub mod icons;
+mod import_data_set_dialog;
 pub mod jobs_ui;
 pub(crate) mod last_brush;
 pub mod levels_clipping;
@@ -96,6 +97,7 @@ mod app;
 mod input;
 mod prefs;
 mod services;
+mod smart_objects_edit_contents_hint;
 #[cfg(not(target_arch = "wasm32"))]
 mod smart_svg_ui;
 #[cfg(target_arch = "wasm32")]
@@ -809,6 +811,8 @@ mod menu_automate_groups_tests;
 #[cfg(test)]
 mod paint_bucket_options_fields_tests;
 #[cfg(test)]
+mod panel_layers_missing_font_badge_tests;
+#[cfg(test)]
 mod patch_rasterize_prompt_tests;
 #[cfg(test)]
 mod patch_shift_constrain_tests;
@@ -816,6 +820,8 @@ mod patch_shift_constrain_tests;
 mod paths_scroll_tests;
 #[cfg(test)]
 mod pencil_pressure_toggles_tests;
+#[cfg(test)]
+mod smart_objects_edit_contents_hint_tests;
 #[cfg(test)]
 mod smudge_alt_finger_tests;
 
@@ -909,6 +915,9 @@ mod dialog_title_ellipsis_tests;
 
 #[cfg(test)]
 mod profile_open_tests;
+
+#[cfg(test)]
+mod type_missing_font_brackets_tests;
 
 #[cfg(test)]
 mod input_tests;
