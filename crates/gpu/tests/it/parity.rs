@@ -691,6 +691,37 @@ fn blend_modes() {
     }
 }
 
+/// 8-bit documents compare Darker / Lighter Color by whole levels (#17533): pixels either side of
+/// each switch, where the unrounded compare picks differently, over three bases.
+#[test]
+fn darker_lighter_color_whole_levels_match_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let bands: [([u8; 3], [[u8; 3]; 4]); 3] = [
+        ([128, 128, 128], [[77, 139, 202], [78, 139, 202], [79, 140, 201], [80, 140, 201]]),
+        ([200, 100, 50], [[69, 135, 206], [69, 136, 206], [71, 136, 205], [71, 137, 205]]),
+        ([40, 160, 90], [[53, 129, 212], [54, 129, 212], [55, 129, 212], [55, 130, 212]]),
+    ];
+    let px = |c: [u8; 3]| [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, 1.0];
+    for depth in [SampleType::U8, SampleType::U16] {
+        for mode in [BlendMode::DarkerColor, BlendMode::LighterColor] {
+            let mut d = Document::new("levels", Size::new(4, 3), ColorMode::Rgb, depth);
+            let mut base = Layer::raster("base", d.pixel_format());
+            let mut top = Layer::raster("top", d.pixel_format());
+            for (y, (b, sources)) in bands.iter().enumerate() {
+                for (x, s) in sources.iter().enumerate() {
+                    let at = Rect::from_xywh(x as i32, y as i32, 1, 1);
+                    base.surface_mut().unwrap().fill_rect(at, &px(*b));
+                    top.surface_mut().unwrap().fill_rect(at, &px(*s));
+                }
+            }
+            top.blend = mode;
+            d.layers.push(base);
+            d.layers.push(top);
+            check(&mut g, &d, &format!("{mode:?} {depth:?}"));
+        }
+    }
+}
+
 /// Photoshop's special eight apply Fill inside the blend (psblend::composite_fill): the GPU's
 /// blend pass takes Fill separately and must match the CPU at low and middle Fill, with Opacity,
 /// over transparency and over an opaque backdrop.
@@ -1885,6 +1916,15 @@ fn effect_cases() -> Vec<(&'static str, Vec<Effect>)> {
         (
             "outer glow softer gradient",
             vec![Effect::OuterGlow(Glow { range: 0.4, ..glow(FxPaint::Gradient(gradient()), GlowTechnique::Softer, 10.0, 0.0, GlowSource::Edge) })],
+        ),
+        // #14949: Jitter moves the gradient position per pixel by the same hash on both sides.
+        (
+            "outer glow softer gradient jitter",
+            vec![Effect::OuterGlow(Glow {
+                common: FxCommon::new(BlendMode::Normal, 0.8),
+                jitter: 0.6,
+                ..glow(FxPaint::Gradient(gradient()), GlowTechnique::Softer, 10.0, 0.0, GlowSource::Edge)
+            })],
         ),
         ("inner glow softer gradient", vec![Effect::InnerGlow(glow(FxPaint::Gradient(gradient()), GlowTechnique::Softer, 7.0, 0.1, GlowSource::Edge))]),
         ("inner glow softer edge", vec![Effect::InnerGlow(glow(FxPaint::Color(Color::rgb(0.9, 1.0, 0.8)), GlowTechnique::Softer, 7.0, 0.2, GlowSource::Edge))]),
