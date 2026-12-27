@@ -34,15 +34,17 @@ fn takes_whole(d: &crate::DocState, id: LayerId) -> bool {
     d.doc.selection.is_none() && d.selected_layers().len() <= 1 && crate::layer_copy_cmds::layered(d.doc.mode) && d.doc.layer(id).is_some()
 }
 
-/// Whether `clip` is one pixel layer taken whole ([`takes_whole`]). The clip holds its pixels within
-/// the canvas too: it is placed by them, as copied pixels are, and Paste Into / Outside, masks and
-/// channels take them instead of the layer (#29629).
-pub(crate) fn whole_pixel_layer(clip: &Clip) -> bool {
+/// Whether `clip` is one pixel layer taken whole ([`takes_whole`]). Its pixels are the clip's own,
+/// so it is placed as copied pixels are (#29629). Paste Into / Outside refuse it where they would
+/// paste it as a layer (#29692).
+fn whole_pixel_layer(clip: &Clip) -> bool {
     matches!(clip.layers.as_deref().map(|copies| copies.layers.as_slice()), Some([only]) if matches!(only.content, LayerContent::Raster(_)))
 }
 
-/// Whether `clip` holds whole layers that are placed as layers, not as their pixels
-/// ([`whole_pixel_layer`]).
+/// Whether `clip` holds whole layers that are placed as layers are, not as copied pixels: every
+/// whole-layer clip but one pixel layer ([`whole_pixel_layer`]). It does not look at the document
+/// pasted into and refuses nothing; [`crate::extra_cmds::paste_into_ready`] has the refusal of
+/// Paste Into and Paste Outside.
 pub(crate) fn placed_as_layers(clip: &Clip) -> bool {
     clip.layers.is_some() && !whole_pixel_layer(clip)
 }
@@ -51,6 +53,8 @@ pub(crate) fn placed_as_layers(clip: &Clip) -> bool {
 fn scratch_doc(doc: &Document) -> Document {
     let mut copies = Document::new("", doc.size, doc.mode, doc.depth);
     copies.icc_profile = doc.icc_profile.clone();
+    // A widened Grayscale source's colours are still in its gray from before (#29778).
+    copies.gray_before_linear.clone_from(&doc.gray_before_linear);
     copies.resolution_dpi = doc.resolution_dpi;
     copies.patterns = doc.patterns.clone();
     copies.text_styles = doc.text_styles.clone();
@@ -466,6 +470,80 @@ fn marquee_bounds(mask: &Surface, canvas: Rect, pixels: Rect, check: &dyn Fn() -
 trait CopyWork: FnOnce(&dyn Fn() -> Result<()>) -> Result<Clip> + Send + 'static {}
 impl<F: FnOnce(&dyn Fn() -> Result<()>) -> Result<Clip> + Send + 'static> CopyWork for F {}
 
+/// Copy's and Cut's refusal of a selection that holds only transparent pixels of the active pixel
+/// layer (#29664). The shell shows it as an alert.
+pub const EMPTY_AREA_COPY: &str = "Copy found no pixels: the selected area is empty.";
+pub const EMPTY_AREA_CUT: &str = "Cut found no pixels: the selected area is empty.";
+
+/// Whether `mask` selects, however faintly, a pixel of `src` that is not fully transparent. A
+/// transparent pixel can still store a colour, so the copied clip's bounds don't tell. A layer
+/// without alpha has no transparent pixels. A Multichannel layer has an RGB surface, so its callers
+/// leave that document mode out.
+fn selects_visible_pixel(src: &Surface, mask: &Surface, canvas: Rect, check: &dyn Fn() -> Result<()>) -> Result<bool> {
+    let fmt = src.format();
+    if !fmt.alpha {
+        return Ok(true);
+    }
+    let area = mask.content_bounds().intersect(&canvas);
+    let (n, mask_n) = (fmt.channels().max(1), mask.format().channels().max(1));
+    for tc in area.tiles() {
+        check()?;
+        let tr = tc.rect().intersect(&area);
+        if src.default_is_clear() && !src.has_tiles_in(tr) {
+            continue;
+        }
+        let pixels = crate::allocation::read_region(src, tr, "copying pixels")?;
+        let cover = crate::allocation::read_region(mask, tr, "copying pixels")?;
+        let visible = |(pixel, cover): (&[f32], &[f32])| pixel.last().is_some_and(|a| *a > 0.0) && cover.first().is_some_and(|c| *c > 0.0);
+        if pixels.chunks_exact(n).zip(cover.chunks_exact(mask_n)).any(visible) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The refusal Copy or Cut `id` gives for an area that holds only transparent pixels of the active
+/// pixel layer, judged before dispatch drops a floating selection: the pixels and selection as they
+/// are once the piece is placed ([`crate::float_cmds::displayed`], [`crate::float_cmds::selection_after_drop`]).
+/// A refused command leaves the piece floating, with no History step and the selection where it was.
+/// Without a floating piece, or for a target other than the layer's pixels (a mask, channel or
+/// colour channel), the command's own check decides.
+pub(crate) fn empty_area_refusal(s: &Session, id: &str, p: &Value) -> Result<()> {
+    let message = match id {
+        "edit.copy" => EMPTY_AREA_COPY,
+        "edit.cut" => EMPTY_AREA_CUT,
+        _ => return Ok(()),
+    };
+    let Some(st) = s.active() else { return Ok(()) };
+    // A Multichannel document's samples are inks: it keeps the command's own check.
+    if crate::float_cmds::floating(st).is_none()
+        || st.doc.mode == ColorMode::Multichannel
+        || crate::commands::is_mask_target(p)
+        || crate::channel_cmds::is_channel_target(p)
+    {
+        return Ok(());
+    }
+    // A call that names its target (`"pixels"` too) copies it whatever the Channels panel targets; only a
+    // call that names none follows the panel.
+    if p.get("target").is_none()
+        && !matches!(
+            st.channel_view.target,
+            crate::channel_cmds::ChannelTarget::Composite | crate::channel_cmds::ChannelTarget::LayerMask | crate::channel_cmds::ChannelTarget::VectorMask
+        )
+    {
+        return Ok(());
+    }
+    if !matches!(crate::color_channels::clip_colors(s, p), Ok(None)) {
+        return Ok(());
+    }
+    let Some(doc) = crate::float_cmds::displayed(st, (0, 0)) else { return Ok(()) };
+    let Some(mask) = crate::float_cmds::selection_after_drop(st) else { return Ok(()) };
+    let Some(layer) = st.active_layer.and_then(|l| doc.layer(l)) else { return Ok(()) };
+    let LayerContent::Raster(_) = &layer.content else { return Ok(()) };
+    let Some(surface) = layer.surface() else { return Ok(()) };
+    if selects_visible_pixel(surface, &mask, doc.bounds(), &|| Ok(()))? { Ok(()) } else { Err(EngineError::Other(message.into())) }
+}
+
 /// Everything [`copy`] needs from the session, checked now; the returned work reads the pixels
 /// and builds the clip, on any thread.
 /// `check` is called between steps and tile batches; an error (a cancelled job) stops the work.
@@ -476,6 +554,13 @@ fn plan_copy(s: &Session, merged: bool, what: &'static str) -> Result<(impl Copy
     let canvas = d.doc.bounds();
     let selection = d.doc.selection.clone();
     let raster = merged || matches!(d.active_layer.and_then(|id| d.doc.layer(id)).map(|l| &l.content), Some(LayerContent::Raster(_)));
+    // Copy Merged, a copy without a selection and other kinds of layers keep the general message.
+    // A Multichannel document's samples are inks: it keeps that message too.
+    let empty_area = (raster && !merged && selection.is_some() && d.doc.mode != ColorMode::Multichannel).then_some(if what == "Cut" {
+        EMPTY_AREA_CUT
+    } else {
+        EMPTY_AREA_COPY
+    });
     let (resolution, doc_id) = (d.doc.resolution_dpi, d.doc.id);
     let (source, layers, pick) = if merged {
         let boards = d.doc.artboards().into_iter().map(|(id, _, b)| (id, b.rect)).collect();
@@ -517,7 +602,14 @@ fn plan_copy(s: &Session, merged: bool, what: &'static str) -> Result<(impl Copy
                 check()?;
                 lift_checked(&flat, selection.as_ref(), canvas, check)?
             }
-            CopySource::Layer(surf) => Clip { components: None, layers, ..lift_checked(&surf, selection.as_ref(), canvas, check)? },
+            CopySource::Layer(surf) => {
+                if let (Some(refusal), Some(mask)) = (empty_area, &selection)
+                    && !selects_visible_pixel(&surf, mask, canvas, check)?
+                {
+                    return Err(EngineError::Other(refusal.into()));
+                }
+                Clip { components: None, layers, ..lift_checked(&surf, selection.as_ref(), canvas, check)? }
+            }
             CopySource::Shown(shown) => {
                 let flat = merged_surface(&shown, what)?;
                 check()?;
@@ -741,11 +833,7 @@ fn paste(s: &mut Session, p: &Value, in_place: bool) -> Result<Value> {
         super::vector_clipboard::layer_target(s)?;
     }
     crate::allocation::checkpoint("pasting pixels")?;
-    let mut clip = s.clipboard.as_ref().cloned().ok_or(EngineError::Other("the clipboard is empty".into()))?;
-    // Paste Into / Outside take the pixels of one pixel layer copied whole (#29629); the clipboard itself stays as it is.
-    if s.paste_pixel_layer_as_pixels && whole_pixel_layer(&clip) {
-        clip.layers = None;
-    }
+    let clip = s.clipboard.as_ref().cloned().ok_or(EngineError::Other("the clipboard is empty".into()))?;
     let Some(d) = s.active() else {
         // Retain the existing Paste in Place path. Ordinary Paste requires a document.
         return new_from_clipboard(s);
@@ -1995,7 +2083,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut",
             &["Edit"],
             Some("Cmd+X"),
-            r##"{"target":"mask|filterMask|quickMask"|{"color":i}|{"colors":[i,…]}|{"channel":i}?=Channels panel target,"layer":id|name?=active (colour targets only)} (a targeted mask, Quick Mask, colour or alpha channel cuts that channel only; a colour set cuts its selected components; the Quick Mask needs a selection)"##,
+            r##"{"target":"mask|filterMask|quickMask"|{"color":i}|{"colors":[i,…]}|{"channel":i}?=Channels panel target,"layer":id|name?=active (colour targets only),"wholeLayer":bool?=false} (without a selection a layer's pixels are cut only with wholeLayer, which a selection still limits; a targeted mask, Quick Mask, colour or alpha channel cuts that channel only; a colour set cuts its selected components; the Quick Mask needs a selection)"##,
             has_pixels,
             |s, p| {
                 if crate::commands::is_mask_target(p) {
@@ -2177,6 +2265,10 @@ mod edit_paste_history_name_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "edit_cut_clear_enabled_tests.rs"]
+mod edit_cut_clear_enabled_tests;
 
 #[cfg(test)]
 #[path = "edit_cut_selection_tests.rs"]
