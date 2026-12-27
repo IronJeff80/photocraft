@@ -252,6 +252,15 @@ fn apply_type_convert_slot(app: &PhotocraftApp, rows: &mut Vec<Row>) {
     }
 }
 
+/// Layer › Rasterize › Layer reads Layers with several layers selected, also while greyed (#30597).
+fn name_rasterize_layer_row(app: &PhotocraftApp, rows: &mut [Row]) {
+    if app.session.active().is_some_and(|st| st.selected_layers().len() > 1)
+        && let Some(item) = find(rows, "layer.rasterize.layer")
+    {
+        item.label = "Layers".into();
+    }
+}
+
 /// The rows before Edit › Menus customization: every command with its label, shortcut and state.
 /// The Keyboard Shortcuts Menus tab reads these, so hidden rows can be unhidden.
 pub fn base_rows(app: &PhotocraftApp) -> Vec<Row> {
@@ -327,6 +336,8 @@ pub fn base_rows(app: &PhotocraftApp) -> Vec<Row> {
     {
         item.label = "Merge Clipping Mask".into();
     }
+    name_delete_row(app, &mut rows);
+    name_rasterize_layer_row(app, &mut rows);
     // Edit › Fade names the step it fades (#13803).
     if let Some(item) = find(&mut rows, "edit.fade") {
         item.label = photocraft_engine::edit_menu_cmds::fade_menu_label(&app.session);
@@ -452,6 +463,20 @@ pub fn base_rows(app: &PhotocraftApp) -> Vec<Row> {
     rows
 }
 
+/// Layer › Delete's first entry names what it deletes: Group for one plain group, Layer for one other layer, and Layers
+/// for several or none (#30493). An artboard and no open document were not measured and keep Layer.
+fn name_delete_row(app: &PhotocraftApp, rows: &mut [Row]) {
+    let Some(st) = app.session.active() else { return };
+    if let Some(item) = find(rows, "layer.delete") {
+        item.label = match st.selected_layers() {
+            [id] if st.doc.layer(*id).is_some_and(crate::layer_menu_ui::plain_group) => "Group",
+            [_] => "Layer",
+            _ => "Layers",
+        }
+        .into();
+    }
+}
+
 /// Edit › Free Transform's label while ⌘T would transform the selected anchors (#16902).
 pub(crate) const FREE_TRANSFORM_POINTS: &str = "Free Transform Points";
 
@@ -548,7 +573,7 @@ pub fn menu_rows(app: &PhotocraftApp) -> Vec<Row> {
         Row::new(&at, format!("{SHOW_ALL_ITEM}{}", path.join(SHOW_ALL_PATH_SEP)).as_str(), "Show All Menu Items")
     };
     menu_customization(app).apply_showing(&mut rows, app.menu_show_all.full.as_deref(), show_all);
-    // With Direct Selection's anchors selected, ⌘T transforms only them: Edit › Free Transform reads
+    // With anchors selected in Direct Selection, Add or Delete Anchor Point, ⌘T transforms only them: Edit › Free Transform reads
     // Free Transform Points and the Transform submenu Transform Points, as in the reference (#16902).
     // After Edit › Menus is applied, which names the submenu by its catalogue title.
     if crate::vector_ui::free_transform_points(app) {
@@ -697,15 +722,18 @@ fn settle(node: &mut Node) -> bool {
 /// While a text edit is open in the active document the Layer menu greys the submenus of whole-layer commands (New Fill
 /// Layer, Arrange, Align, ...) row by row (#32918). The native menu reads only each submenu's own state, so it would keep
 /// such a submenu open with every row greyed inside: grey each Layer submenu that has no row available, as the in-window
-/// bar does by itself.
+/// bar does by itself. Layer Mask is greyed as a whole outside a text edit too (#30512).
 fn layer_submenu_availability(app: &PhotocraftApp, bar: &mut MenuBar) {
-    if !super::enable_rules::editing_here(app) {
-        return;
-    }
+    let editing = super::enable_rules::editing_here(app);
+    let no_masks = super::enable_rules::layer_mask_menu_blocks(app, "layer.layerMask.");
     let Some(menu) = bar.menus.iter_mut().find(|menu| menu.title == "Layer") else { return };
     for node in &mut menu.children {
-        if matches!(node, Node::Submenu { .. }) {
-            settle(node);
+        match node {
+            // Show All Menu Items, listed while one of its rows is hidden, does not hold the entry open.
+            Node::Submenu { label, enabled, .. } if no_masks && label == "Layer Mask" => *enabled = false,
+            // Greyed too when every row is off for another cause, as with no document open.
+            Node::Submenu { label, .. } if editing || label == "Layer Mask" => _ = settle(node),
+            _ => {}
         }
     }
 }
@@ -873,6 +901,10 @@ mod view_snap_to_enabled_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "layer_align_selection_label_tests.rs"]
 mod layer_align_selection_label_tests;
+
+#[cfg(test)]
+#[path = "layer_delete_label_tests.rs"]
+mod layer_delete_label_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "quick_mask_shortcut_text_tests.rs"]

@@ -2811,6 +2811,10 @@ pub(super) fn front(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str, para
             }))
         }
         "layer.smartObjects.replaceContents" => {
+            // The engine's rule first, as the greyed item applies it: several selected smart objects open no picker.
+            if let Some(why) = app.session.disabled_reason_with(id, params) {
+                return Some(Err(why));
+            }
             let st = app.session.active()?;
             let (doc, layer) = (st.doc.id, st.active_layer?);
             // The reference's picker is titled "Replace File" (#31775); the system keeps its own button label.
@@ -3022,6 +3026,14 @@ pub(crate) fn write_copy_with(app: &mut PhotocraftApp, doc: &photocraft_doc::Doc
     write(path, &bytes)?;
     app.detach_others_from_file(path, doc.id);
     app.restamp_own_file(doc.id, path);
+    // Over the document's own file, Revert goes back to the canvas that was written, not to the live one.
+    let written = doc.canvas_state;
+    let _ = app.with_document(doc.id, |app| {
+        if let Some(st) = app.session.active_mut() {
+            st.copied_to(path, written);
+        }
+        Ok(())
+    });
     let template = "Saved a copy as {path}";
     app.ui.status = crate::i18n::fmt(tl!(template), &[("path", path)]);
     app.ui.status_error = false;
