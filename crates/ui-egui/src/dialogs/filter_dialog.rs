@@ -607,6 +607,9 @@ fn document_derived(command: &str, key: &str) -> bool {
         || command == "view.proofSetup"
 }
 
+/// The parameter of `type.warpText` that removes Faux Bold with the warp. It is no row of the dialog (#32432).
+const REMOVE_FAUX_BOLD: &str = "removeFauxBold";
+
 const PATTERN_FILL_CREATE: &str = photocraft_engine::pattern_fill_cmds::CREATE;
 
 /// The layer properties `layer.newFillLayer.pattern` takes besides the pattern's placement.
@@ -617,6 +620,7 @@ const PATTERN_LAYER_PROPERTIES: [&str; 5] = ["name", "labelColor", "mode", "opac
 /// background still makes that artboard. A Convert to Frame step can name the layer it converts. Equalize's editor asks
 /// only for its scope, so the layer and the mask or channel target a step names stay with it (#30381). An imported Flame
 /// step hides the recorded descriptor it is saved back from. A Pattern Fill step keeps the layer properties it recorded.
+/// A Warp Text step that removed Faux Bold holds it in the editor's own fields, [`open_recorded_warp_text`].
 pub(crate) fn hidden_values(command: &str, recorded: &Value) -> Map<String, Value> {
     if command == crate::equalize_ui::COMMAND {
         return ["layer", "target"]
@@ -640,6 +644,20 @@ pub(crate) fn add_hidden_values(params: &mut Value, hidden: &Map<String, Value>)
         for (key, value) in hidden {
             object.entry(key.clone()).or_insert_with(|| value.clone());
         }
+    }
+}
+
+/// OK with Style None removes the warp only, and Faux Bold stays (#32432).
+fn keep_faux_bold_without_a_style(warp_text: &mut Map<String, Value>) {
+    if warp_text.get("style").and_then(Value::as_str) == Some("none") {
+        warp_text.remove(REMOVE_FAUX_BOLD);
+    }
+}
+
+/// Warp Text's dialog values `map` as OK runs them: Style None keeps Faux Bold. Other commands' values stay as they are.
+fn warp_text_params(command: &str, map: &mut Map<String, Value>) {
+    if command == "type.warpText" {
+        keep_faux_bold_without_a_style(map);
     }
 }
 
@@ -825,6 +843,10 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
         .filter(|p| {
             // This answer belongs to the confirmation, never a remembered form setting.
             if command == CONVERT_PROFILE && p.key == "adjustmentLayers" {
+                return false;
+            }
+            // The question before the dialog answers this one (#32432).
+            if command == "type.warpText" && p.key == REMOVE_FAUX_BOLD {
                 return false;
             }
             // These optional profile sources belong to scripting and the batch chooser. The
@@ -1346,6 +1368,7 @@ const RESETS_TO_OPENING: &[&str] = &[
     "filter.other.minimum",
     "filter.other.offset",
     "filter.pixelate.mezzotint",
+    emboss_angle::COMMAND,
     "filter.stylize.traceContour",
     "layer.matting.colorDecontaminate",
 ];
@@ -1790,6 +1813,10 @@ fn builder(
             } else {
                 Label::from(tl!("PhotoCraft"))
             });
+        if key == "filter.pixelate.mezzotint" {
+            // Type is the first control. The default first-field policy skips it for Seed (#30874).
+            dialog = dialog.shaped(|dialog| dialog.initial_focus(craft::ui::runtime::focus::Initial::Control));
+        }
         if key == "edit.defineCustomShape" {
             dialog = dialog.opens_on_field(true);
         }
@@ -2050,7 +2077,14 @@ pub fn open(app: &mut PhotocraftApp, command: &str) -> Result<DialogId, String> 
     {
         refuse_locked_warp_text(app, &targets)?;
     }
-    open_as(app, command, previews(command), None, None)
+    open_as(app, command, previews(command), None, None, &Map::new())
+}
+
+/// Warp Text's dialog after its question about Faux Bold was answered with OK: its OK removes Faux Bold with the
+/// warp, and is refused while another document is active (#32432).
+pub(crate) fn open_warp_text_removing_faux_bold(app: &mut PhotocraftApp) -> Result<DialogId, String> {
+    let fixed = Map::from_iter([(REMOVE_FAUX_BOLD.to_owned(), json!(true))]);
+    open_as(app, "type.warpText", previews("type.warpText"), None, None, &fixed)
 }
 
 /// Warp Text on a type layer with a locked position: the alert says so instead of the dialog (#32434).
@@ -2083,10 +2117,13 @@ pub(crate) fn refuse_recorded_warp_text(app: &mut PhotocraftApp, command: &str, 
     refuse_locked_warp_text(app, menu.as_ref().unwrap_or(params))
 }
 
-/// Opens Warp Text for a recorded step on the layers its own `params` name.
+/// Opens Warp Text for a recorded step on the layers its own `params` name. A step that removed Faux Bold opens with
+/// that in the dialog's own values, so the preview and OK use it and Style None drops it (#32432).
 pub(crate) fn open_recorded_warp_text(app: &mut PhotocraftApp, params: &Value) -> Result<DialogId, String> {
     refuse_recorded_warp_text(app, "type.warpText", params)?;
-    open_as(app, "type.warpText", previews("type.warpText"), None, Some(params))
+    let removes = params.get(REMOVE_FAUX_BOLD).and_then(Value::as_bool) == Some(true);
+    let fixed = if removes { Map::from_iter([(REMOVE_FAUX_BOLD.to_owned(), json!(true))]) } else { Map::new() };
+    open_as(app, "type.warpText", previews("type.warpText"), None, Some(params), &fixed)
 }
 
 /// [`open`] for a recorded step that names its `layer`: Convert to Frame's Width and Height read
@@ -2100,7 +2137,7 @@ pub(crate) fn open_for_layer(app: &mut PhotocraftApp, command: &str, layer: Opti
         return Err(crate::shortcut_dispatch::LAYER_LOCKED.into());
     }
     small_area_alert(app, command)?;
-    open_as(app, command, previews(command), layer, None)
+    open_as(app, command, previews(command), layer, None, &Map::new())
 }
 
 /// Picture Frame in an area it is too large for: an alert says so instead of opening the dialog (#31608). The error
@@ -2132,16 +2169,18 @@ pub(crate) fn open_define_brush_preset(app: &mut PhotocraftApp) -> Result<Dialog
 /// canvas still places a preview that changes the document's size (#1436); its tests reach that path through here.
 #[doc(hidden)]
 pub fn open_previewing(app: &mut PhotocraftApp, command: &str) -> Result<DialogId, String> {
-    open_as(app, command, true, None, None)
+    open_as(app, command, true, None, None, &Map::new())
 }
 
 /// `recorded` are the params of a recorded Warp Text step, whose targets replace the ones a menu entry would change.
+/// `fixed` holds values the command needs that no row edits.
 fn open_as(
     app: &mut PhotocraftApp,
     command: &str,
     preview: bool,
     layer: Option<photocraft_doc::LayerId>,
     recorded: Option<&Value>,
+    fixed: &Map<String, Value>,
 ) -> Result<DialogId, String> {
     let spec = photocraft_engine::commands::find(command).ok_or_else(|| format!("{command} has no dialog"))?;
     let mut params = params(app, command, spec.params);
@@ -2149,11 +2188,7 @@ fn open_as(
         params = params.into_iter().map(|p| crate::menus::frame_convert_row(app, layer, &p.key).unwrap_or(p)).collect();
     }
     let mut fields = fields(app, command, &params);
-    // Auto Options… keeps the Levels layer whose menu opened it, whichever layer is active at OK (#25709).
-    let levels_layer = layer.filter(|_| command == photocraft_engine::presets::levels::AUTO);
-    if let Some(layer) = levels_layer {
-        fields.set("layer", FieldValue::Json(json!(layer.0)));
-    }
+    overlay(&params, fixed, &mut fields);
     // Crystallize draws new cells on every run: the preview and OK share a seed drawn here, and the Seed field keeps
     // its 0 (#27685).
     if command == "filter.pixelate.crystallize" {
@@ -2172,13 +2207,18 @@ fn open_as(
     }
     let params = if command == "edit.definePattern" { super::define_pattern_dialog::rows(app, &fields, params)? } else { params };
     let params = if command == super::define_brush_dialog::COMMAND { brush_name_row(app, &fields, params) } else { params };
-    let captured = match command {
-        MATCH_COLOR => json!(app.session.active().map(|st| (st.doc.id, st.active_layer))),
+    let captured = match (command, layer) {
+        (MATCH_COLOR, _) => json!(app.session.active().map(|st| (st.doc.id, st.active_layer))),
         // The Depth Map Source lists this document's alpha channels by index.
-        rows::LENS_BLUR => json!({ LENS_BLUR_DOCUMENT: app.session.active().map(|st| st.doc.id) }),
-        _ if levels_layer.is_some() => {
-            // OK under another active document is refused, as a frame dialog's is.
+        (rows::LENS_BLUR, _) => json!({ LENS_BLUR_DOCUMENT: app.session.active().map(|st| st.doc.id) }),
+        (photocraft_engine::presets::levels::AUTO, Some(layer)) => {
+            // Auto Options… keeps the Levels layer and document whose menu opened it (#25709).
+            fields.set("layer", FieldValue::Json(json!(layer.0)));
             json!({ "frameDocument": app.session.active().map(|st| st.doc.id) })
+        }
+        _ if fixed.contains_key(REMOVE_FAUX_BOLD) => {
+            // The question's OK covers this document only; the host refuses OK on another (#32432).
+            json!({ "frameDocument": app.session.active().map(|st| st.doc.id.0) })
         }
         _ => Value::Null,
     };
@@ -2245,7 +2285,7 @@ fn open_as(
     {
         fields.set("opacity", opacity);
     }
-    // Emboss opens with the last confirmed Angle; Reset gives the default, as for its other rows.
+    // Emboss opens with the last confirmed Angle. Reset restores that opening value.
     if filter_of(command) == emboss_angle::COMMAND
         && let Some(angle) = emboss_angle::remembered(app.ctx(), command)
     {
@@ -2262,8 +2302,9 @@ fn open_as(
         // and Scale Effects (#14994) reopen at their defaults even if an older version saved values.
         // On a Duotone document the document's own type wins over the last confirmed one (#29005).
         crate::dialogs::params::open_param_unsaved(app, command, fields, captured, build)
-    } else if command == "layer.matting.defringe" {
-        // Defringe opens at Width 1 every time, also if an older version saved a width (#30573).
+    } else if ["layer.matting.defringe", photocraft_engine::lens_cmds::LENS].contains(&command) {
+        // Ignore old saved values. Defringe starts at Width 1 (#30573). Lens Correction starts with neutral
+        // settings and no profile (#30709).
         crate::dialogs::params::open_param_unsaved(app, command, fields, captured, build)
     } else {
         crate::dialogs::params::open_param(app, command, fields, captured, build)
@@ -2626,6 +2667,7 @@ pub(crate) fn command_params(command: &str, fields: &DialogFields) -> Value {
         // The greyed checkbox is display-only: keep its remembered value but never flatten this document.
         map.insert("flatten".into(), json!(false));
     }
+    warp_text_params(command, &mut map);
     rows::library_shape_params(command, &mut map);
     apply_whole_expand_radius(command, fields, &mut map);
     apply_match_color_selection_params(command, fields, &mut map);
@@ -3456,9 +3498,8 @@ pub(super) fn finish(
     if outcome.is_ok() && cmd == "view.newGuideLayout" {
         app.ui.view.guide_layout = params;
     }
-    // OK in New Artboard from Layers makes the Artboard tool current, its bar showing the new board (#14579). A
-    // step dialog of a playing action keeps the tool, as scripts and the control channel do.
-    if outcome.is_ok() && cmd == "layer.new.artboardFromLayers" && token.is_none() {
+    // Both New Artboard dialogs select the tool for the new board (#14579, #25789). Playing actions keep the current tool.
+    if outcome.is_ok() && token.is_none() && matches!(cmd.as_str(), "layer.new.artboard" | "layer.new.artboardFromLayers") {
         crate::tool_memory::select(app, crate::state::Tool::Artboard);
     }
     if outcome.is_ok() {

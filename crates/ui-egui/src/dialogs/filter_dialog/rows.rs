@@ -454,6 +454,16 @@ fn lens_blur(app: &PhotocraftApp, params: &mut [Param]) {
         }
         *depth_map = depth_map.clone().not_remembered();
     }
+    if let Some(depth_map) = row(params, "depthMap")
+        && let ParamKind::Choice { options, .. } = &depth_map.kind
+    {
+        let sources: Vec<_> = options.iter().filter(|(id, _)| id != "none").map(|(id, _)| id.clone()).collect();
+        for key in ["focalDistance", "invert"] {
+            if let Some(field) = row(params, key) {
+                *field = field.clone().enabled_when_in("depthMap", sources.iter().cloned());
+            }
+        }
+    }
 }
 
 /// Lens Blur's Shape menu entries, from Triangle (3) to Octagon (8).
@@ -1101,9 +1111,24 @@ fn hdr_toning(params: &mut Vec<Param>) {
 
 // --- Radial Blur -----------------------------------------------------------------------------------------------
 
-/// Radial Blur's centre is one point row, shown for both methods (Spin and Zoom). `centerX` and `centerY` stay the
-/// command's keys; the family splits the point back into them.
+/// Radial Blur's Method and Quality are two titled groups of radio buttons, "Blur Method" over "Quality", so all five
+/// choices show and each is one click away (#30134). The `method` and `quality` values stay, and each group opens on
+/// the default of the choice row it replaces, so actions, smart filters and `ui.dialog.set` read as before.
+///
+/// The centre is one point row, shown for both methods (Spin and Zoom). `centerX` and `centerY` stay the command's
+/// keys; the family splits the point back into them.
 fn radial_blur(params: &mut Vec<Param>) {
+    let option = |id: &str, label: &'static str| (id.to_owned(), Label::from(label));
+    let methods = vec![option("spin", tl!("Spin")), option("zoom", tl!("Zoom"))];
+    let qualities = vec![option("draft", tl!("Draft")), option("good", tl!("Good")), option("best", tl!("Best"))];
+    for (key, title, options) in [("method", tl!("Blur Method"), methods), ("quality", tl!("Quality"), qualities)] {
+        let Some(p) = row(params, key) else { continue };
+        let default = match &p.kind {
+            ParamKind::Choice { default, .. } => default.clone(),
+            _ => None,
+        };
+        *p = Param::new(key, Label::from(title), ParamKind::radio(options, default));
+    }
     let at = params.iter().position(|p| p.key == "centerX").unwrap_or(params.len());
     params.retain(|p| !matches!(p.key.as_str(), "centerX" | "centerY"));
     // Point rows store percentages. The command uses fractions, with the same midpoint.
@@ -1123,10 +1148,16 @@ fn mezzotint(params: &mut [Param]) {
     let Some(p) = row(params, "type") else { return };
     let ParamKind::Choice { options, .. } = &p.kind else { return };
     let starts: Vec<usize> = options.iter().enumerate().filter(|(_, (id, _))| MEZZOTINT_GROUP_STARTS.contains(&id.as_str())).map(|(i, _)| i).collect();
+    // Type has initial focus. Enter on the closed list still applies the dialog (#30874).
+    *p = p.clone().choice_submits_on_enter(true);
     for index in starts {
         *p = p.clone().separated_at(index);
     }
 }
+
+#[cfg(test)]
+#[path = "../../radial_blur_radio_groups_tests.rs"]
+mod radial_blur_radio_groups_tests;
 
 #[cfg(test)]
 #[path = "replace_color_swatch_tests.rs"]
